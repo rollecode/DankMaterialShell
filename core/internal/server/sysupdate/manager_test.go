@@ -2,6 +2,7 @@ package sysupdate
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -121,6 +122,7 @@ type repoTestBackend struct {
 	stopTestBackend
 	repo    RepoKind
 	pkgs    []Package
+	err     error
 	onCheck func()
 }
 
@@ -130,7 +132,7 @@ func (b *repoTestBackend) CheckUpdates(context.Context) ([]Package, error) {
 	if b.onCheck != nil {
 		b.onCheck()
 	}
-	return b.pkgs, nil
+	return b.pkgs, b.err
 }
 
 func TestExcludedOverlaysAreNotChecked(t *testing.T) {
@@ -170,5 +172,38 @@ func TestExcludedOverlaysAreNotChecked(t *testing.T) {
 	m.runRefresh(t.Context(), false)
 	if got := names(); !slices.Equal(got, []string{"bash"}) {
 		t.Fatalf("packages after excluding mid-check = %v, want [bash]", got)
+	}
+}
+
+func TestRemovedBackendDropsItsPackages(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	system := &repoTestBackend{stopTestBackend: stopTestBackend{id: "pacman"}, repo: RepoSystem, pkgs: []Package{{Name: "bash", Repo: RepoSystem, Backend: "pacman"}}}
+	flatpak := &repoTestBackend{stopTestBackend: stopTestBackend{id: "flatpak"}, repo: RepoFlatpak, pkgs: []Package{{Name: "org.gnome.Platform", Repo: RepoFlatpak, Backend: "flatpak"}}}
+	installed := Selection{System: system, Overlay: []Backend{flatpak}}
+	m := &Manager{
+		selection:      installed,
+		selectBackends: func(context.Context) Selection { return installed },
+		notifyDirty:    make(chan struct{}, 1),
+		stopChan:       make(chan struct{}),
+	}
+	m.runRefresh(t.Context(), false)
+
+	installed = Selection{System: system}
+	flatpak.err = errors.New(`exec: "flatpak": executable file not found in $PATH`)
+	m.runRefresh(t.Context(), false)
+
+	state := m.GetState()
+	var names []string
+	for _, p := range state.Packages {
+		names = append(names, p.Name)
+	}
+	if !slices.Equal(names, []string{"bash"}) {
+		t.Fatalf("packages after removing flatpak = %v, want [bash]", names)
+	}
+	if state.Error != nil {
+		t.Fatalf("error after removing flatpak = %+v, want none", state.Error)
+	}
+	if len(state.Backends) != 1 || state.Backends[0].ID != "pacman" {
+		t.Fatalf("backends after removing flatpak = %+v, want [pacman]", state.Backends)
 	}
 }

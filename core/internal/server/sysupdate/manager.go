@@ -34,8 +34,10 @@ type Manager struct {
 	state       State
 	subscribers pubsub.Broker[State]
 
-	selection Selection
-	excluded  map[RepoKind]bool
+	selection      Selection
+	selectBackends func(context.Context) Selection
+	excluded       map[RepoKind]bool
+	excludedRepos  []string
 
 	notifyDirty chan struct{}
 	stopChan    chan struct{}
@@ -86,15 +88,8 @@ func NewManager(runningVersion string) (*Manager, error) {
 	m.state.Distro = id
 	m.state.DistroPretty = pretty
 
-	m.selection = Select(context.Background())
-	m.state.Backends = m.selection.Info()
-	if len(m.state.Backends) == 0 {
-		m.state.Error = &ErrorInfo{
-			Code:    ErrCodeNoBackend,
-			Message: "no supported package manager found",
-			Hint:    "install a supported package manager (pacman, dnf, apt, zypper, xbps, pkg), flatpak or homebrew",
-		}
-	}
+	m.selectBackends = Select
+	m.reselect(context.Background())
 
 	m.notifierWG.Add(1)
 	go m.notifier()
@@ -197,15 +192,44 @@ func (m *Manager) SetInterval(seconds int) {
 
 // SetExcluded stops checking the named overlay repos; the shell hides their cached packages.
 func (m *Manager) SetExcluded(repos []string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.excludedRepos = slices.Clone(repos)
+	m.excluded = excludedSet(m.selection, repos)
+}
+
+func excludedSet(sel Selection, repos []string) map[RepoKind]bool {
 	set := make(map[RepoKind]bool, len(repos))
-	for _, b := range m.selection.Overlay {
+	for _, b := range sel.Overlay {
 		if slices.Contains(repos, string(b.Repo())) {
 			set[b.Repo()] = true
 		}
 	}
+	return set
+}
+
+// Picks up a package manager installed or removed since startup.
+func (m *Manager) reselect(ctx context.Context) {
+	sel := m.selectBackends(ctx)
 	m.mu.Lock()
-	m.excluded = set
-	m.mu.Unlock()
+	defer m.mu.Unlock()
+	m.selection = sel
+	m.excluded = excludedSet(sel, m.excludedRepos)
+	m.state.Backends = sel.Info()
+	if len(m.state.Backends) > 0 {
+		return
+	}
+	m.state.Error = &ErrorInfo{
+		Code:    ErrCodeNoBackend,
+		Message: "no supported package manager found",
+		Hint:    "install a supported package manager (pacman, dnf, apt, zypper, xbps, pkg), flatpak or homebrew",
+	}
+}
+
+func (m *Manager) currentSelection() Selection {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.selection
 }
 
 func (m *Manager) checkBackends() []Backend {
@@ -241,7 +265,7 @@ func (m *Manager) Refresh(opts RefreshOptions) {
 }
 
 func (m *Manager) Upgrade(opts UpgradeOptions) error {
-	if len(m.selection.All()) == 0 {
+	if len(m.currentSelection().All()) == 0 {
 		return errors.New("no backend available")
 	}
 
@@ -354,8 +378,12 @@ func (m *Manager) runRefresh(parent context.Context, manual bool) {
 	ctx, cancel := context.WithTimeout(parent, checkTimeout)
 	defer cancel()
 
+	if m.selectBackends != nil {
+		m.reselect(ctx)
+	}
+
 	// Move the deadline or the scheduler spins.
-	if len(m.selection.All()) == 0 {
+	if len(m.currentSelection().All()) == 0 {
 		m.mu.Lock()
 		m.state.NextCheckUnix = time.Now().Unix() + int64(m.state.IntervalSeconds)
 		m.mu.Unlock()
@@ -473,7 +501,8 @@ func (m *Manager) runUpgrade(ctx context.Context, opts UpgradeOptions) {
 		opts.Targets = append([]Package(nil), m.state.Packages...)
 		m.mu.RUnlock()
 	}
-	if isPacmanFamily(m.selection.System) {
+	sel := m.currentSelection()
+	if isPacmanFamily(sel.System) {
 		opts.Ignored = dropPacmanRepoIgnores(opts.Ignored, opts.Targets)
 	}
 	opts.Targets = dropIgnoredTargets(opts.Targets, opts.Ignored)
@@ -488,7 +517,7 @@ func (m *Manager) runUpgrade(ctx context.Context, opts UpgradeOptions) {
 		return
 	}
 
-	backends := upgradeBackends(m.selection, opts)
+	backends := upgradeBackends(sel, opts)
 	if len(backends) == 0 {
 		if len(opts.Targets) > 0 {
 			m.setError(ErrCodeNoBackend, "all pending updates are excluded by current settings (AUR/Flatpak/Homebrew disabled)")
